@@ -1453,10 +1453,22 @@ public static class WallpaperFinder
 
 public static class RenderedDesktopCapture
 {
+    private static readonly IntPtr DpiAwarenessContextPerMonitorAwareV2 = new(-4);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr dpiContext);
+
     public static WallpaperCandidate? CapturePrimaryMonitor()
     {
+        IntPtr previousDpiContext = IntPtr.Zero;
+
         try
         {
+            // Screen.Bounds is DPI-virtualized in a non-DPI-aware host (for example
+            // a headless verifier). Switch only this thread to PMv2 so capture dimensions
+            // and coordinates are physical monitor pixels.
+            previousDpiContext = SetThreadDpiAwarenessContext(DpiAwarenessContextPerMonitorAwareV2);
+
             var screen = Screen.PrimaryScreen ?? Screen.AllScreens
                 .OrderByDescending(item => (long)item.Bounds.Width * item.Bounds.Height)
                 .FirstOrDefault();
@@ -1500,6 +1512,19 @@ public static class RenderedDesktopCapture
         catch
         {
             return null;
+        }
+        finally
+        {
+            if (previousDpiContext != IntPtr.Zero)
+            {
+                try
+                {
+                    SetThreadDpiAwarenessContext(previousDpiContext);
+                }
+                catch
+                {
+                }
+            }
         }
     }
 }
