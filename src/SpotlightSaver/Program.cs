@@ -440,7 +440,7 @@ public static class SaveFolderResolver
                        FileAccess.Write,
                        FileShare.None,
                        1,
-                       FileOptions.DeleteOnClose
+                       FileOptions.None
                    ))
             {
                 stream.WriteByte(0x53);
