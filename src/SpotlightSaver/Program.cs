@@ -7,6 +7,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 namespace SpotlightSaver;
 
@@ -1079,7 +1080,7 @@ public sealed record WallpaperCandidate(string Path, string Source);
 public static class WallpaperFinder
 {
     private const int SPI_GETDESKWALLPAPER = 0x0073;
-    private const int MAX_PATH = 260;
+    private const int WALLPAPER_PATH_BUFFER = 32768;
 
     [DllImport("user32.dll", CharSet = CharSet.Auto)]
     private static extern int SystemParametersInfo(int uAction, int uParam, StringBuilder lpvParam, int fuWinIni);
@@ -1088,10 +1089,12 @@ public static class WallpaperFinder
     {
         var candidates = new List<WallpaperCandidate>();
 
-        var current = GetCurrentWallpaperPath();
-        if (!string.IsNullOrWhiteSpace(current) && File.Exists(current))
+        foreach (var current in GetCurrentWallpaperPaths())
         {
-            candidates.Add(new WallpaperCandidate(current, "Current Windows wallpaper"));
+            if (File.Exists(current))
+            {
+                candidates.Add(new WallpaperCandidate(current, "Current Windows wallpaper"));
+            }
         }
 
         foreach (var file in GetThemeCacheFiles())
@@ -1099,25 +1102,51 @@ public static class WallpaperFinder
             candidates.Add(new WallpaperCandidate(file, "Windows theme cache"));
         }
 
-        foreach (var file in GetSpotlightFiles())
-        {
-            candidates.Add(new WallpaperCandidate(file, "Windows Spotlight asset cache"));
-        }
+        candidates.AddRange(GetSpotlightCandidates());
 
         return candidates
             .Where(x => File.Exists(x.Path))
+            .GroupBy(x => x.Path, StringComparer.OrdinalIgnoreCase)
+            .Select(group => group.OrderByDescending(Score).First())
             .Where(x => ImageHelper.IsImage(x.Path))
-            .OrderByDescending(x => Score(x))
+            .OrderByDescending(Score)
             .FirstOrDefault();
     }
 
-    private static string? GetCurrentWallpaperPath()
+    private static IEnumerable<string> GetCurrentWallpaperPaths()
     {
-        var buffer = new StringBuilder(MAX_PATH);
-        SystemParametersInfo(SPI_GETDESKWALLPAPER, buffer.Capacity, buffer, 0);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        var path = buffer.ToString();
-        return string.IsNullOrWhiteSpace(path) ? null : path;
+        var buffer = new StringBuilder(WALLPAPER_PATH_BUFFER);
+        if (SystemParametersInfo(SPI_GETDESKWALLPAPER, buffer.Capacity, buffer, 0) != 0)
+        {
+            var spiPath = buffer.ToString().Trim();
+            if (!string.IsNullOrWhiteSpace(spiPath) && seen.Add(spiPath))
+            {
+                yield return spiPath;
+            }
+        }
+
+        string? registryPath = null;
+
+        try
+        {
+            using var desktopKey = Registry.CurrentUser.OpenSubKey(@"Control Panel\Desktop");
+            registryPath = desktopKey?.GetValue("WallPaper") as string;
+        }
+        catch
+        {
+        }
+
+        if (!string.IsNullOrWhiteSpace(registryPath))
+        {
+            registryPath = Environment.ExpandEnvironmentVariables(registryPath.Trim());
+
+            if (seen.Add(registryPath))
+            {
+                yield return registryPath;
+            }
+        }
     }
 
     private static IEnumerable<string> GetThemeCacheFiles()
@@ -1132,35 +1161,107 @@ public static class WallpaperFinder
         }
 
         var cached = Path.Combine(themeRoot, "CachedFiles");
-        if (Directory.Exists(cached))
+        foreach (var file in EnumerateFilesSafe(cached, recurse: false))
         {
-            foreach (var file in Directory.GetFiles(cached))
+            yield return file;
+        }
+    }
+
+    private static IEnumerable<WallpaperCandidate> GetSpotlightCandidates()
+    {
+        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        var windowsRoot = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+
+        var sources = new[]
+        {
+            new
             {
-                yield return file;
+                Path = Path.Combine(
+                    localAppData,
+                    "Packages",
+                    "MicrosoftWindows.Client.CBS_cw5n1h2txyewy",
+                    "LocalCache",
+                    "Microsoft",
+                    "IrisService"
+                ),
+                Source = "Windows Spotlight desktop cache (IrisService)",
+                Recurse = true
+            },
+            new
+            {
+                Path = Path.Combine(
+                    localAppData,
+                    "Packages",
+                    "Microsoft.Windows.ContentDeliveryManager_cw5n1h2txyewy",
+                    "LocalState",
+                    "Assets"
+                ),
+                Source = "Windows Spotlight legacy asset cache",
+                Recurse = false
+            },
+            new
+            {
+                Path = Path.Combine(
+                    windowsRoot,
+                    "SystemApps",
+                    "MicrosoftWindows.Client.CBS_cw5n1h2txyewy",
+                    "DesktopSpotlight",
+                    "Assets",
+                    "Images"
+                ),
+                Source = "Windows Spotlight system fallback images",
+                Recurse = false
+            },
+            new
+            {
+                Path = Path.Combine(
+                    windowsRoot,
+                    "SystemApps",
+                    "MicrosoftWindows.Client.CBS_cw5n1h2txyewy",
+                    "DesktopSpotlightAssets",
+                    "Images"
+                ),
+                Source = "Windows Spotlight system fallback images",
+                Recurse = false
+            }
+        };
+
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var source in sources)
+        {
+            foreach (var file in EnumerateFilesSafe(source.Path, source.Recurse))
+            {
+                if (seen.Add(file))
+                {
+                    yield return new WallpaperCandidate(file, source.Source);
+                }
             }
         }
     }
 
-    private static IEnumerable<string> GetSpotlightFiles()
+    private static IEnumerable<string> EnumerateFilesSafe(string root, bool recurse)
     {
-        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-
-        var assets = Path.Combine(
-            localAppData,
-            "Packages",
-            "Microsoft.Windows.ContentDeliveryManager_cw5n1h2txyewy",
-            "LocalState",
-            "Assets"
-        );
-
-        if (!Directory.Exists(assets))
+        if (!Directory.Exists(root))
         {
-            yield break;
+            return Array.Empty<string>();
         }
 
-        foreach (var file in Directory.GetFiles(assets))
+        try
         {
-            yield return file;
+            var options = new EnumerationOptions
+            {
+                RecurseSubdirectories = recurse,
+                IgnoreInaccessible = true,
+                ReturnSpecialDirectories = false,
+                AttributesToSkip = FileAttributes.ReparsePoint
+            };
+
+            return Directory.EnumerateFiles(root, "*", options).ToArray();
+        }
+        catch
+        {
+            return Array.Empty<string>();
         }
     }
 
@@ -1174,9 +1275,24 @@ public static class WallpaperFinder
             score += 9_000_000_000;
         }
 
+        if (candidate.Source.Contains("IrisService", StringComparison.OrdinalIgnoreCase))
+        {
+            score += 8_000_000_000;
+        }
+
         if (candidate.Source.Contains("theme", StringComparison.OrdinalIgnoreCase))
         {
             score += 5_000_000_000;
+        }
+
+        if (candidate.Source.Contains("legacy", StringComparison.OrdinalIgnoreCase))
+        {
+            score += 3_000_000_000;
+        }
+
+        if (IsPackagedSpotlightPlaceholder(candidate.Path))
+        {
+            score -= 20_000_000_000;
         }
 
         try
@@ -1201,6 +1317,15 @@ public static class WallpaperFinder
         }
 
         return score;
+    }
+
+    private static bool IsPackagedSpotlightPlaceholder(string path)
+    {
+        return path.Contains(
+                   @"\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\",
+                   StringComparison.OrdinalIgnoreCase
+               )
+               && Path.GetFileName(path).StartsWith("image_", StringComparison.OrdinalIgnoreCase);
     }
 }
 
