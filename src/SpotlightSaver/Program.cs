@@ -275,16 +275,39 @@ public sealed class MainForm : Form
 
             if (candidate is null)
             {
-                statusLabel.Text = "No usable wallpaper image found.";
-                lastSavedLink.Visible = false;
+                statusLabel.Text = "No source file found. Capturing the displayed desktop...";
+                Refresh();
 
-                SleekDialog.ShowInfo(
-                    this,
-                    "No image found",
-                    "SpotlightSaver could not find a usable wallpaper or Spotlight image."
-                );
+                var wasVisible = Visible;
+                Hide();
 
-                return;
+                try
+                {
+                    await Task.Delay(300);
+                    candidate = await Task.Run(RenderedDesktopCapture.CapturePrimaryMonitor);
+                }
+                finally
+                {
+                    if (wasVisible)
+                    {
+                        Show();
+                        Activate();
+                    }
+                }
+
+                if (candidate is null)
+                {
+                    statusLabel.Text = "No usable wallpaper image found.";
+                    lastSavedLink.Visible = false;
+
+                    SleekDialog.ShowInfo(
+                        this,
+                        "No image found",
+                        "SpotlightSaver could not find a source image or capture the displayed desktop."
+                    );
+
+                    return;
+                }
             }
 
             var timestamp = DateTime.Now.ToString("yyyy-MM-dd_HH-mm-ss");
@@ -1081,6 +1104,46 @@ public static class WallpaperFinder
 {
     private const int SPI_GETDESKWALLPAPER = 0x0073;
     private const int WALLPAPER_PATH_BUFFER = 32768;
+    private static readonly Guid DesktopWallpaperClsid = new("C2CF3110-460E-4FC1-B9D0-8A1C0C9CC4BD");
+
+    [ComImport]
+    [Guid("B92B56A9-8B55-4E14-9A89-0199BBB6F93B")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IDesktopWallpaper
+    {
+        void SetWallpaper([MarshalAs(UnmanagedType.LPWStr)] string monitorId, [MarshalAs(UnmanagedType.LPWStr)] string wallpaper);
+
+        [return: MarshalAs(UnmanagedType.LPWStr)]
+        string GetWallpaper([MarshalAs(UnmanagedType.LPWStr)] string monitorId);
+
+        [return: MarshalAs(UnmanagedType.LPWStr)]
+        string GetMonitorDevicePathAt(uint monitorIndex);
+
+        uint GetMonitorDevicePathCount();
+
+        void GetMonitorRECT([MarshalAs(UnmanagedType.LPWStr)] string monitorId, out DesktopWallpaperRect displayRect);
+
+        void SetBackgroundColor(uint color);
+        uint GetBackgroundColor();
+        void SetPosition(int position);
+        int GetPosition();
+        void SetSlideshow(IntPtr items);
+        IntPtr GetSlideshow();
+        void SetSlideshowOptions(int options, uint slideshowTick);
+        void GetSlideshowOptions(out int options, out uint slideshowTick);
+        void AdvanceSlideshow([MarshalAs(UnmanagedType.LPWStr)] string monitorId, int direction);
+        int GetStatus();
+        void Enable([MarshalAs(UnmanagedType.Bool)] bool enable);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DesktopWallpaperRect
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
 
     [DllImport("user32.dll", CharSet = CharSet.Auto)]
     private static extern int SystemParametersInfo(int uAction, int uParam, StringBuilder lpvParam, int fuWinIni);
@@ -1102,6 +1165,7 @@ public static class WallpaperFinder
             candidates.Add(new WallpaperCandidate(file, "Windows theme cache"));
         }
 
+        candidates.AddRange(GetBingWallpaperCandidates());
         candidates.AddRange(GetSpotlightCandidates());
 
         return candidates
@@ -1113,9 +1177,71 @@ public static class WallpaperFinder
             .FirstOrDefault();
     }
 
+    private static IEnumerable<string> GetPerMonitorWallpaperPaths()
+    {
+        var paths = new List<string>();
+        object? instance = null;
+
+        try
+        {
+            var type = Type.GetTypeFromCLSID(DesktopWallpaperClsid);
+
+            if (type is null)
+            {
+                return paths;
+            }
+
+            instance = Activator.CreateInstance(type);
+
+            if (instance is not IDesktopWallpaper desktopWallpaper)
+            {
+                return paths;
+            }
+
+            var count = desktopWallpaper.GetMonitorDevicePathCount();
+
+            for (uint index = 0; index < count; index++)
+            {
+                var monitorId = desktopWallpaper.GetMonitorDevicePathAt(index);
+                var path = desktopWallpaper.GetWallpaper(monitorId);
+
+                if (!string.IsNullOrWhiteSpace(path) && File.Exists(path))
+                {
+                    paths.Add(Environment.ExpandEnvironmentVariables(path.Trim()));
+                }
+            }
+        }
+        catch
+        {
+        }
+        finally
+        {
+            if (instance is not null && Marshal.IsComObject(instance))
+            {
+                try
+                {
+                    Marshal.FinalReleaseComObject(instance);
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        return paths;
+    }
+
     private static IEnumerable<string> GetCurrentWallpaperPaths()
     {
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var path in GetPerMonitorWallpaperPaths())
+        {
+            if (!string.IsNullOrWhiteSpace(path) && seen.Add(path))
+            {
+                yield return path;
+            }
+        }
 
         var buffer = new StringBuilder(WALLPAPER_PATH_BUFFER);
         if (SystemParametersInfo(SPI_GETDESKWALLPAPER, buffer.Capacity, buffer, 0) != 0)
@@ -1164,6 +1290,26 @@ public static class WallpaperFinder
         foreach (var file in EnumerateFilesSafe(cached, recurse: false))
         {
             yield return file;
+        }
+    }
+
+    private static IEnumerable<WallpaperCandidate> GetBingWallpaperCandidates()
+    {
+        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        var packagesRoot = Path.Combine(localAppData, "Packages");
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var packageRoot in EnumerateDirectoriesSafe(packagesRoot, "Microsoft.BingWallpaper_*"))
+        {
+            var imagesRoot = Path.Combine(packageRoot, "LocalState", "images");
+
+            foreach (var file in EnumerateFilesSafe(imagesRoot, recurse: true))
+            {
+                if (seen.Add(file))
+                {
+                    yield return new WallpaperCandidate(file, "Bing Wallpaper package cache");
+                }
+            }
         }
     }
 
@@ -1303,6 +1449,84 @@ public static class WallpaperFinder
         return score;
     }
 
+}
+
+public static class RenderedDesktopCapture
+{
+    private static readonly IntPtr DpiAwarenessContextPerMonitorAwareV2 = new(-4);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr dpiContext);
+
+    public static WallpaperCandidate? CapturePrimaryMonitor()
+    {
+        IntPtr previousDpiContext = IntPtr.Zero;
+
+        try
+        {
+            // Screen.Bounds is DPI-virtualized in a non-DPI-aware host (for example
+            // a headless verifier). Switch only this thread to PMv2 so capture dimensions
+            // and coordinates are physical monitor pixels.
+            previousDpiContext = SetThreadDpiAwarenessContext(DpiAwarenessContextPerMonitorAwareV2);
+
+            var screen = Screen.PrimaryScreen ?? Screen.AllScreens
+                .OrderByDescending(item => (long)item.Bounds.Width * item.Bounds.Height)
+                .FirstOrDefault();
+
+            if (screen is null || screen.Bounds.Width <= 0 || screen.Bounds.Height <= 0)
+            {
+                return null;
+            }
+
+            var tempRoot = Path.Combine(Path.GetTempPath(), "SpotlightSaver");
+            Directory.CreateDirectory(tempRoot);
+
+            var outputPath = Path.Combine(
+                tempRoot,
+                $"rendered-desktop-{DateTime.UtcNow:yyyyMMdd-HHmmss}-{Guid.NewGuid():N}.png"
+            );
+
+            using (var bitmap = new Bitmap(
+                       screen.Bounds.Width,
+                       screen.Bounds.Height,
+                       System.Drawing.Imaging.PixelFormat.Format32bppArgb
+                   ))
+            using (var graphics = Graphics.FromImage(bitmap))
+            {
+                graphics.CopyFromScreen(
+                    screen.Bounds.Left,
+                    screen.Bounds.Top,
+                    0,
+                    0,
+                    screen.Bounds.Size,
+                    CopyPixelOperation.SourceCopy
+                );
+
+                bitmap.Save(outputPath, System.Drawing.Imaging.ImageFormat.Png);
+            }
+
+            return ImageHelper.IsImage(outputPath)
+                ? new WallpaperCandidate(outputPath, "Rendered desktop fallback (native-resolution PNG)")
+                : null;
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            if (previousDpiContext != IntPtr.Zero)
+            {
+                try
+                {
+                    SetThreadDpiAwarenessContext(previousDpiContext);
+                }
+                catch
+                {
+                }
+            }
+        }
+    }
 }
 
 public static class ImageHelper
