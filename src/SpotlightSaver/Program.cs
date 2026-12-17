@@ -1171,72 +1171,70 @@ public static class WallpaperFinder
     {
         var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         var windowsRoot = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
-
-        var sources = new[]
-        {
-            new
-            {
-                Path = Path.Combine(
-                    localAppData,
-                    "Packages",
-                    "MicrosoftWindows.Client.CBS_cw5n1h2txyewy",
-                    "LocalCache",
-                    "Microsoft",
-                    "IrisService"
-                ),
-                Source = "Windows Spotlight desktop cache (IrisService)",
-                Recurse = true
-            },
-            new
-            {
-                Path = Path.Combine(
-                    localAppData,
-                    "Packages",
-                    "Microsoft.Windows.ContentDeliveryManager_cw5n1h2txyewy",
-                    "LocalState",
-                    "Assets"
-                ),
-                Source = "Windows Spotlight legacy asset cache",
-                Recurse = false
-            },
-            new
-            {
-                Path = Path.Combine(
-                    windowsRoot,
-                    "SystemApps",
-                    "MicrosoftWindows.Client.CBS_cw5n1h2txyewy",
-                    "DesktopSpotlight",
-                    "Assets",
-                    "Images"
-                ),
-                Source = "Windows Spotlight system fallback images",
-                Recurse = false
-            },
-            new
-            {
-                Path = Path.Combine(
-                    windowsRoot,
-                    "SystemApps",
-                    "MicrosoftWindows.Client.CBS_cw5n1h2txyewy",
-                    "DesktopSpotlightAssets",
-                    "Images"
-                ),
-                Source = "Windows Spotlight system fallback images",
-                Recurse = false
-            }
-        };
-
+        var packagesRoot = Path.Combine(localAppData, "Packages");
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        foreach (var source in sources)
+        foreach (var packageRoot in EnumerateDirectoriesSafe(packagesRoot, "MicrosoftWindows.Client.CBS_*"))
         {
-            foreach (var file in EnumerateFilesSafe(source.Path, source.Recurse))
+            var irisService = Path.Combine(packageRoot, "LocalCache", "Microsoft", "IrisService");
+
+            foreach (var file in EnumerateFilesSafe(irisService, recurse: true))
             {
                 if (seen.Add(file))
                 {
-                    yield return new WallpaperCandidate(file, source.Source);
+                    yield return new WallpaperCandidate(file, "Windows Spotlight desktop cache (IrisService)");
                 }
             }
+        }
+
+        foreach (var packageRoot in EnumerateDirectoriesSafe(packagesRoot, "Microsoft.Windows.ContentDeliveryManager_*"))
+        {
+            var assets = Path.Combine(packageRoot, "LocalState", "Assets");
+
+            foreach (var file in EnumerateFilesSafe(assets, recurse: false))
+            {
+                if (seen.Add(file))
+                {
+                    yield return new WallpaperCandidate(file, "Windows Spotlight asset cache");
+                }
+            }
+        }
+
+        var systemApps = Path.Combine(windowsRoot, "SystemApps");
+
+        foreach (var packageRoot in EnumerateDirectoriesSafe(systemApps, "MicrosoftWindows.Client.CBS_*"))
+        {
+            foreach (var relativePath in new[]
+            {
+                Path.Combine("DesktopSpotlight", "Assets", "Images"),
+                Path.Combine("DesktopSpotlightAssets", "Images")
+            })
+            {
+                foreach (var file in EnumerateFilesSafe(Path.Combine(packageRoot, relativePath), recurse: false))
+                {
+                    if (seen.Add(file))
+                    {
+                        yield return new WallpaperCandidate(file, "Windows Spotlight system fallback images");
+                    }
+                }
+            }
+        }
+    }
+
+    private static IEnumerable<string> EnumerateDirectoriesSafe(string root, string pattern)
+    {
+        if (!Directory.Exists(root))
+        {
+            return Array.Empty<string>();
+        }
+
+        try
+        {
+            return Directory.EnumerateDirectories(root, pattern, SearchOption.TopDirectoryOnly).ToArray();
+        }
+        catch
+        {
+            return Array.Empty<string>();
         }
     }
 
@@ -1268,65 +1266,43 @@ public static class WallpaperFinder
     private static long Score(WallpaperCandidate candidate)
     {
         var info = new FileInfo(candidate.Path);
-        long score = info.LastWriteTimeUtc.Ticks / 1000000L;
+
+        // For cache candidates, freshness is the primary signal. Windows can leave
+        // several Spotlight generations on disk at once, and the newer pipeline
+        // is not necessarily the cache that was updated most recently.
+        long score = info.LastWriteTimeUtc.Ticks;
 
         if (candidate.Source.Contains("Current", StringComparison.OrdinalIgnoreCase))
         {
-            score += 9_000_000_000;
-        }
-
-        if (candidate.Source.Contains("IrisService", StringComparison.OrdinalIgnoreCase))
-        {
-            score += 8_000_000_000;
-        }
-
-        if (candidate.Source.Contains("theme", StringComparison.OrdinalIgnoreCase))
-        {
-            score += 5_000_000_000;
-        }
-
-        if (candidate.Source.Contains("legacy", StringComparison.OrdinalIgnoreCase))
-        {
-            score += 3_000_000_000;
-        }
-
-        if (IsPackagedSpotlightPlaceholder(candidate.Path))
-        {
-            score -= 20_000_000_000;
+            return long.MaxValue - 1;
         }
 
         try
         {
             using var image = Image.FromFile(candidate.Path);
 
+            // Tie-break only. These values are deliberately smaller than one second
+            // of DateTime ticks so an older high-resolution image cannot beat a newer one.
             if (image.Width > image.Height)
             {
-                score += 1_000_000;
+                score += 5_000_000;
             }
 
             if (image.Width >= 1000 && image.Height >= 700)
             {
-                score += 1_000_000;
+                score += 2_000_000;
             }
 
-            score += image.Width * image.Height;
+            score += Math.Min(2_000_000, (long)image.Width * image.Height / 10);
         }
         catch
         {
-            score -= 10_000_000;
+            score -= TimeSpan.TicksPerDay;
         }
 
         return score;
     }
 
-    private static bool IsPackagedSpotlightPlaceholder(string path)
-    {
-        return path.Contains(
-                   @"\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\",
-                   StringComparison.OrdinalIgnoreCase
-               )
-               && Path.GetFileName(path).StartsWith("image_", StringComparison.OrdinalIgnoreCase);
-    }
 }
 
 public static class ImageHelper
