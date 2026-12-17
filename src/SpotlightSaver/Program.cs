@@ -23,7 +23,7 @@ internal static class Program
 
 public sealed class MainForm : Form
 {
-    private readonly string saveFolder;
+    private string saveFolder;
     private readonly SleekButton saveButton;
     private readonly SleekButton openFolderButton;
     private readonly Label statusLabel;
@@ -266,6 +266,15 @@ public sealed class MainForm : Form
 
         try
         {
+            var resolvedSaveFolder = SaveFolderResolver.Resolve(saveFolder);
+            if (!string.Equals(resolvedSaveFolder, saveFolder, StringComparison.OrdinalIgnoreCase))
+            {
+                saveFolder = resolvedSaveFolder;
+                UpdateSaveLocationUi();
+                statusLabel.Text = $"Windows Security protects Pictures. Saving to {saveFolder}.";
+                Refresh();
+            }
+
             Directory.CreateDirectory(saveFolder);
 
             statusLabel.Text = "Finding current wallpaper...";
@@ -364,6 +373,12 @@ public sealed class MainForm : Form
         }
     }
 
+    private void UpdateSaveLocationUi()
+    {
+        saveLocationLabel.Text = $"Default save location: {saveFolder}";
+        saveButton.Text = $"Save Current Wallpaper{Environment.NewLine}Default: {saveFolder}";
+    }
+
     private static void OpenPath(string path)
     {
         Process.Start(new ProcessStartInfo
@@ -371,6 +386,89 @@ public sealed class MainForm : Form
             FileName = path,
             UseShellExecute = true
         });
+    }
+}
+
+public static class SaveFolderResolver
+{
+    public static string Resolve(string preferredFolder)
+    {
+        if (CanWrite(preferredFolder))
+        {
+            return preferredFolder;
+        }
+
+        var downloads = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            "Downloads",
+            "SpotlightSaver"
+        );
+
+        if (CanWrite(downloads))
+        {
+            return downloads;
+        }
+
+        var localFallback = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "SpotlightSaver",
+            "Saved"
+        );
+
+        if (CanWrite(localFallback))
+        {
+            return localFallback;
+        }
+
+        throw new IOException(
+            "Windows blocked SpotlightSaver from writing to Pictures, Downloads, and the local app-data fallback."
+        );
+    }
+
+    public static bool CanWrite(string folder)
+    {
+        string? probePath = null;
+
+        try
+        {
+            Directory.CreateDirectory(folder);
+            probePath = Path.Combine(folder, $".spotlightsaver-write-{Guid.NewGuid():N}.tmp");
+
+            using (var stream = new FileStream(
+                       probePath,
+                       FileMode.CreateNew,
+                       FileAccess.Write,
+                       FileShare.None,
+                       1,
+                       FileOptions.None
+                   ))
+            {
+                stream.WriteByte(0x53);
+                stream.Flush(true);
+            }
+
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            if (!string.IsNullOrWhiteSpace(probePath))
+            {
+                try
+                {
+                    if (File.Exists(probePath))
+                    {
+                        File.Delete(probePath);
+                    }
+                }
+                catch
+                {
+                }
+            }
+        }
     }
 }
 
